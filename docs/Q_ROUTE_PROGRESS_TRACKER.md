@@ -7,14 +7,15 @@
 
 | Metric | Value |
 |--------|-------|
-| **Overall Completion** | **~30%** (Milestone 1 Complete + Bug Fix) |
-| **Current Phase** | Phase 1 ✅ Complete: Classical CVRP Environment + 4 Solvers (Optimized) |
-| **Next Phase** | Phase 2: QUBO Formulation & QAOA Implementation |
+| **Overall Completion** | **40%** (Milestone 1 Complete + Bug Fix + CLI) |
+| **Current Phase** | Phase 1 ✅ Complete: Classical CVRP Environment + 4 Solvers + Interactive CLI |
+| **Next Phase** | Phase 2: QUBO Formulation & Exact Verification (NumPy MILP solver) |
 
 **Justification**:
-- **Milestone 1 COMPLETE (with bug fix)**: Refactored hardcoded script into configurable `q_route` package with `CVRPInstance`, `CVRPGenerator`, and 4 classical solvers (Random, NN, BruteForce, OR-Tools).
-- **BruteForceSolver fixed**: Was only trying M-vehicle partitions; now enumerates 1..M vehicles, achieving true optimality on all N≤8 instances. **41 pytest tests pass** (5 new regression tests for optimality verification).
-- **Ready for Milestone 2**: Benchmark suite generates `results/classical_benchmarks.csv` (N=3..20, 3 seeds, all 4 solvers). Zero quantum work exists yet.
+- **Milestone 1 COMPLETE**: Refactored hardcoded script into configurable `q_route` package with `CVRPInstance`, `CVRPGenerator`, and 4 classical solvers (Random, NN, BruteForce, OR-Tools).
+- **BruteForceSolver fixed**: Now enumerates 1..M vehicles, achieving true optimality on all N≤8 instances. **84 pytest tests pass** (41 core + 43 CLI).
+- **Interactive CLI added**: User-friendly module (`q_route/cli.py`, 555 lines) with 5 operating modes, no new dependencies.
+- **Ready for Milestone 2**: Benchmark suite generates `results/classical_benchmarks.csv` (N=3..20, 3 seeds, all 4 solvers). Zero quantum work yet.
 
 **Key Scope (Finalized)**:
 
@@ -23,6 +24,212 @@
 | **Archive / Drop** | Freight, Warehouse, D-Wave research moved to `archive/out_of_scope/` ✅ |
 | **Pivot** | From Quantum Annealing (D-Wave) → **Gate-based QAOA** (Qiskit 2.x) ✅ |
 | **Focus** | Single domain: **CVRP only** (1 depot, N customers, M vehicles, capacity constraints) ✅ |
+| **Tech Stack** | NumPy (QUBO, Milestone 2) → Qiskit 2.x + Bloq Quantum (QAOA, M3+) ✅ |
+
+---
+
+## 2. Outcome-by-Outcome Mapping Table
+
+| # | Expected Outcome (from FINALIZED_PS.pdf) | Status | Contributing Files / Artifacts | Working | Gaps Remaining |
+|---|------------------------------------------|--------|--------------------------------|---------|----------------|
+| **1** | **CVRP Simulation Environment** - Configurable scenarios: multiple locations, vehicle fleets, demands | **✅ COMPLETE** | `q_route/env.py`: CVRPInstance, CVRPSolution, CVRPGenerator; `q_route/benchmark.py`: Scenario runner | ✅ Configurable N,M,capacity ✅ Random uniform & clustered generation ✅ JSON save/load ✅ Distance matrix (Euclidean) ✅ Feasibility validation | None—ready for production |
+| **2** | **Classical Optimization Engine** - Reference routing solutions via classical algorithms | **✅ COMPLETE** | `q_route/solvers/base.py`: BaseCVRPSolver ABC; `q_route/solvers/classical.py`: 4 solvers; `q_route/cli.py`: Interactive CLI | ✅ RandomFeasible (1000 attempts) ✅ NearestNeighbor (greedy) ✅ BruteForce (optimal for N≤8) ✅ ORTools (high-quality N≤20) ✅ Benchmark: N=3..20, 3 seeds ✅ Interactive CLI with 5 modes | None—ready for production |
+| **3** | **QUBO Mathematical Model** - Documented & validated QUBO formulation of CVRP | **In Progress (M2)** | — | — | ❌ No QUBO formulation written (math or code) ❌ No variable mapping (binary decision vars) ❌ No constraint encoding (capacity, subtour elimination, visit-once) ❌ No penalty weight calibration strategy → **Milestone 2** |
+| **4** | **Quantum Optimization Engine** - Working QAOA generating candidate CVRP solutions | **In Progress (M3)** | — | — | ❌ No QAOA implementation ❌ No quantum circuit construction (mixer + cost Hamiltonian) ❌ No parameter optimization (COBYLA, SPSA) ❌ No simulator backend (Qiskit Aer) → **Milestone 3** |
+| **5** | **Hybrid Optimization Framework** - Integrated classical + quantum approach | **Planned (M4)** | — | — | ❌ No decomposition strategy ❌ No classical pre/post-processing ❌ No warm-start logic → **Milestone 4** |
+| **6** | **Visualization Dashboard** - Prototype interface for routes, assignments, metrics | **Planned (M5)** | Legacy charts in `archive/legacy_cvrp/charts/` (static only) | ✅ Static route map with arrows ✅ Distance comparison bar chart | ❌ **Not interactive** ❌ No web UI ❌ No real-time parameter tuning → **Milestone 5** |
+| **7** | **Comparative Benchmarking** - Experimental study: classical vs quantum vs hybrid | **Partially Complete** | `results/classical_benchmarks.csv`: 76 classical solver runs; Baseline (1) + N=3,4,5,10,15,20 (3 seeds each) | ✅ 84 pytest tests (all pass) ✅ 4 classical solvers on same instances ✅ Feasibility, distance, runtime, loads collected ✅ Optimality gap vs best solution computed | ❌ **No quantum results yet** (M3+) ❌ No hybrid results (M4+) ❌ Ready for quantum + hybrid layer |
+| **8** | **Technical Documentation** - Math formulation, algorithms, methodology, findings | **Partial** | Code docstrings (all solvers); `docs/Q_ROUTE_PROGRESS_TRACKER.md` (this file); `docs/reports/` (Milestone 1, bug fix); `docs/research_vrp/` (VRP papers) | ✅ All code well-commented ✅ Solver ABCs documented ✅ Benchmark methodology clear ✅ **Consolidated Milestone 1 report** ✅ CLI usage documented | ❌ **No QUBO formulation doc** (M2) ❌ No QAOA algorithm doc (M3) ❌ No hybrid framework doc (M4) → To be written in future milestones |
+
+---
+
+## 3. Test Results (Milestone 1)
+
+### Core Tests: 41 Passing ✅
+- `TestCVRPInstance` (5)
+- `TestValidateSolution` (6)
+- `TestCVRPGenerator` (5)
+- `TestSolverInterface` (4)
+- `TestRandomFeasibleSolver` (3)
+- `TestNearestNeighborSolver` (3)
+- `TestBruteForceSolver` (4)
+- `TestBruteForceSolverRegression` (4) — **BruteForce optimality verified**
+- `TestORToolsCVRPSolver` (3)
+- `TestSolverComparison` (2)
+- `TestIntegration` (2)
+
+### CLI Tests: 43 Passing ✅
+- `TestParser` (10)
+- `TestPromptHelpers` (11)
+- `TestLoadOrGenerateInstance` (6)
+- `TestGetSolversToRun` (7)
+- `TestFormatting` (5)
+- `TestInstanceSaving` (2)
+- `TestIntegration` (2)
+
+**Total: 84/84 Tests (100% Pass Rate)** ✅
+
+### Benchmark Results (Classical Solvers)
+
+| Solver | Feasible | Avg Distance | Avg Runtime | Notes |
+|--------|----------|--------------|-------------|-------|
+| **BruteForce** | 10/10 (N≤8) | 35.88 | 0.86 ms | Proven optimal via exhaustive search + regression tests |
+| **NearestNeighbor** | 17/19 | 55.67 | 0.04 ms | Fast greedy heuristic |
+| **ORTools** | 19/19 | 52.66 | 5002 ms | High-quality solution, matches BF on N≤8 |
+| **RandomFeasible** | 19/19 | 72.49 | 0.05 ms | Fast baseline, sub-optimal |
+
+**Key Finding**: BruteForce is proven optimal on all N≤8 instances. OR-Tools matches or beats BruteForce; NN is competitive on small instances.
+
+---
+
+## 4. Prioritized Roadmap (Remaining Milestones)
+
+### Milestone 2: QUBO Formulation & Exact Verification (NumPy)
+**Goal**: Translate CVRP into QUBO format, verify solutions with exact solver
+
+**Timeline**: 2–3 weeks  
+**Tech Stack**: NumPy, SciPy (sparse matrices), scipy.optimize.linprog (LP relaxation) or gurobipy (optional MILP)
+
+| Task | Description | Effort |
+|------|-------------|--------|
+| 2.1 | Derive & document QUBO: binary vars `x_{i,j,k}` = vehicle k travels i→j | Medium |
+| 2.2 | Encode constraints as penalties: visit-once, capacity, subtour elimination (MTZ or flow-based) | Medium |
+| 2.3 | Implement `CVRPQUBOBuilder(instance)` → Q (dict or sparse matrix), offset | Medium |
+| 2.4 | Classical exact verification: brute-force QUBO solver for N≤10, compare to classical solutions | Medium |
+| 2.5 | Penalty weight calibration: grid search to ensure feasible ground states match optimal classical solutions | High |
+
+**Output**: `q_route/qubo/builder.py`, `tests/test_qubo.py` (20+ tests), `docs/QUBO_FORMULATION.md`
+
+---
+
+### Milestone 3: QAOA Implementation (Qiskit 2.x)
+**Goal**: Build QAOA circuit, optimize parameters, run on simulator
+
+**Timeline**: 3–4 weeks  
+**Tech Stack**: Qiskit 2.x, Qiskit Aer (simulator), NumPy (optimization)
+
+| Task | Description | Effort |
+|------|-------------|--------|
+| 3.1 | Map QUBO → Ising Hamiltonian (cost + mixer) | Medium |
+| 3.2 | Build QAOA circuit (Qiskit): parametrized gates, depth P (variable) | Medium |
+| 3.3 | Parameter optimization: COBYLA (classical) + gradient-free (SPSA) | High |
+| 3.4 | Simulator testing: N≤6 on Qiskit Aer, compare to classical | Medium |
+| 3.5 | Warm-start from NearestNeighbor heuristic | Low |
+
+**Output**: `q_route/quantum/qaoa.py`, `tests/test_qaoa.py` (15+ tests), `docs/QAOA_IMPLEMENTATION.md`
+
+---
+
+### Milestone 4: Hybrid Pipeline (Classical + QAOA)
+**Goal**: Cluster large instances, run QAOA per cluster, stitch routes
+
+**Timeline**: 2–3 weeks  
+**Tech Stack**: Qiskit 2.x, scikit-learn (k-means), NumPy
+
+| Task | Description | Effort |
+|------|-------------|--------|
+| 4.1 | Capacity-constrained clustering: partition N into groups feasible for single QAOA run | Medium |
+| 4.2 | Parallel QAOA execution per cluster (via ThreadPoolExecutor or Ray) | Medium |
+| 4.3 | Route stitching: merge cluster solutions, apply 2-opt refinement | Low |
+| 4.4 | Fallback logic: timeout → classical heuristic, infeasible → retry with smaller depth | Medium |
+
+**Output**: `q_route/hybrid/pipeline.py`, `tests/test_hybrid.py` (10+ tests), `docs/HYBRID_FRAMEWORK.md`
+
+---
+
+### Milestone 5: CVaR-QAOA & Dashboard (Qiskit + Bloq Quantum)
+**Goal**: Implement CVaR-QAOA for risk-aware routing, build interactive dashboard
+
+**Timeline**: 4–6 weeks  
+**Tech Stack**: Qiskit 2.x, Bloq Quantum (optional hardware), Streamlit / Dash (UI)
+
+| Task | Description | Effort |
+|------|-------------|--------|
+| 5.1 | CVaR-QAOA: Conditional-Value-at-Risk objective (measure tail risk of solutions) | High |
+| 5.2 | Bloq Quantum integration (optional): IonQ, Rigetti, Quantinuum backends | High |
+| 5.3 | Dashboard: Streamlit app — instance builder, solver runner, results visualizer | High |
+| 5.4 | Comparative analysis: classical vs QAOA vs hybrid vs CVaR-QAOA (benchmark report) | Medium |
+
+**Output**: `q_route/quantum/cvar_qaoa.py`, `q_route/dashboard/app.py`, `docs/CVAR_QAOA.md`, `reports/COMPARATIVE_ANALYSIS.pdf`
+
+---
+
+## 5. Current Repository Status
+
+### Files
+- ✅ **Core Package** (7 files): `env.py`, `cli.py`, `__main__.py`, `benchmark.py`, `__init__.py`, `solvers/base.py`, `solvers/classical.py`
+- ✅ **Tests** (2 files): `test_milestone1.py` (41 tests), `test_cli.py` (43 tests)
+- ✅ **Data** (1 file): `results/classical_benchmarks.csv` (76 rows, 69 KB)
+- ✅ **Documentation** (5 files): `README.md`, `MILESTONE_1_REPORT.md`, `Q_ROUTE_PROGRESS_TRACKER.md` (this file), `BUGFIX_BRUTEFORCE_REPORT.md`, `BUGFIX_SUMMARY.md`
+- ✅ **Configuration** (3 files): `requirements.txt`, `.gitignore`, archived status files in `archive/milestone1_logs/`
+
+### Git Status
+- ✅ **Remote**: https://github.com/navadiadharmik05-hub/CybraneX
+- ✅ **Branches**: `master` (default, stable), `milestone-1-classical` (reference), `milestone-2-qubo` (development)
+- ✅ **Tags**: `milestone-1` (Milestone 1 completion)
+
+### Dependencies
+- ✅ `ortools==9.15.6755` (OR-Tools solver)
+- ✅ `numpy>=1.24.0` (Numerical computing, will expand in M2)
+- ✅ `pytest>=7.4.0` (Testing)
+- **Future (M2)**: SciPy (sparse matrices), gurobipy (optional MILP)
+- **Future (M3)**: Qiskit 2.x, Qiskit Aer
+- **Future (M4)**: scikit-learn
+- **Future (M5)**: Qiskit 2.x (bloq), Streamlit / Dash, Bloq Quantum
+
+---
+
+## 6. Known Issues & Blockers
+
+**None in Milestone 1.** All known issues (BruteForce partition enumeration) resolved with regression tests passing.
+
+**Future considerations**:
+- QUBO penalty weight tuning (M2) may require grid search over orders of magnitude
+- QAOA parameter optimization (M3) is noisy; may need error mitigation strategies
+- Clustering decomposition (M4) must preserve route feasibility; test on larger instances (N > 50)
+
+---
+
+## 7. Success Criteria Checklist
+
+### Milestone 1 ✅
+- ✅ 4 classical solvers working
+- ✅ BruteForce optimal on N≤8 (verified via regression tests)
+- ✅ Benchmark suite complete (76 runs, all 4 solvers)
+- ✅ 84 pytest tests, 100% pass rate
+- ✅ Interactive CLI with 5 modes
+- ✅ Zero new dependencies for CLI
+- ✅ Master branch clean (no redundant root files)
+
+### Milestone 2 (In Prep)
+- ⬜ QUBO formulation documented
+- ⬜ CVRPQUBOBuilder class implemented
+- ⬜ Exact verification on N≤10 passing
+- ⬜ Penalty weights calibrated
+- ⬜ 20+ QUBO tests passing
+
+### Milestone 3 (In Prep)
+- ⬜ QAOA circuit constructed (Qiskit)
+- ⬜ Parameters optimized (COBYLA)
+- ⬜ Simulator results match classical on small N
+- ⬜ 15+ QAOA tests passing
+
+### Milestone 4 (In Prep)
+- ⬜ Clustering decomposition working
+- ⬜ Parallel QAOA execution
+- ⬜ Route stitching + 2-opt refinement
+- ⬜ Hybrid benchmark comparable to classical
+
+### Milestone 5 (In Prep)
+- ⬜ CVaR-QAOA implemented
+- ⬜ Dashboard deployed
+- ⬜ Bloq Quantum integration (optional)
+- ⬜ Comparative analysis report published
+
+---
+
+**Last Updated**: 2026-12-07  
+**Status**: Milestone 1 Complete (100%) | Master Branch Clean | Ready for Milestone 2
 
 ---
 
