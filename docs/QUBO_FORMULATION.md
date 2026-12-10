@@ -1,8 +1,8 @@
 # QUBO Formulation for Capacitated Vehicle Routing Problem (CVRP)
 
-**Document Version**: 1.0  
+**Document Version**: 2.0  
 **Date**: 2026-12-07  
-**Status**: Milestone 2 Specification  
+**Status**: Milestone 2 Complete (rebuilt)  
 **Author**: Q-Route Development Team
 
 ---
@@ -11,380 +11,360 @@
 
 1. [Executive Summary](#executive-summary)
 2. [Problem Definition](#problem-definition)
-3. [QUBO Formulation](#qubo-formulation)
-4. [Constraint Encoding](#constraint-encoding)
-5. [Penalty Weight Calibration](#penalty-weight-calibration)
-6. [Implementation Strategy](#implementation-strategy)
-7. [Validation & Testing](#validation--testing)
+3. [The Full Edge-Based CVRP QUBO (why it explodes)](#the-full-edge-based-cvrp-qubo)
+4. [RouteQUBOBuilder: Position-Based Single-Vehicle TSP](#routequbobuilder-position-based-single-vehicle-tsp)
+5. [CapacityClusterQUBOBuilder: Capacity-Constrained Clustering](#capacityclusterqubobuilder-capacity-constrained-clustering)
+6. [QUBO <-> Ising Conversion](#qubo--ising-conversion)
+7. [Exact Solver & Validation](#exact-solver--validation)
+8. [Test Results](#test-results)
 
 ---
 
 ## Executive Summary
 
-This document defines a Quadratic Unconstrained Binary Optimization (QUBO) formulation of the Capacitated Vehicle Routing Problem (CVRP). The formulation:
+This document defines Quadratic Unconstrained Binary Optimization (QUBO)
+formulations for the Capacitated Vehicle Routing Problem (CVRP) and records the
+rebuilt Milestone 2 implementation in `q_route/qubo/`.
 
-- **Variables**: Binary decision variables $x_{i,j,k}$ indicating whether vehicle $k$ travels directly from location $i$ to location $j$
-- **Objective**: Minimize total travel distance subject to routing and capacity constraints
-- **Constraints**: Encoded as penalty terms with calibrated weights to ensure feasibility
+Two complementary formulations are provided:
 
-**Key Properties**:
-- ✅ Scales to any problem size (N customers, M vehicles)
-- ✅ Exact formulation: optimal classical QUBO solution = optimal CVRP solution
-- ✅ Ready for quantum solvers (QAOA, annealing) via standard QUBO input format
-- ✅ Verifiable: ground state matches classical solver on N≤10
+* **RouteQUBOBuilder** — an exact, position-based single-vehicle TSP QUBO using
+  `N_c^2` qubits (9 for N_c=3, 16 for N_c=4). Exact ground-state verification
+  against `BruteForceSolver` is feasible up to 16 qubits.
+* **CapacityClusterQUBOBuilder** — a capacity-constrained customer-clustering
+  QUBO using assignment variables `y_{i,k}` plus binary-encoded slack bits per
+  vehicle, turning `<= Q` into an exact equality without blowing up to
+  `(N+1)*N*M`.
+
+**Key qubit-scaling result**: the classical edge-based CVRP QUBO needs
+`(N+1)*N*M` routing variables plus flow/subroutine-elimination auxiliary
+variables. Even for tiny instances (N=3, M=2) this exceeds ~24 qubits, which
+prevents exact ground-state verification and local QAOA simulation. The rebuilt
+position-based RouteQUBOBuilder stays at or below 16 qubits (N_c<=4), the
+target ceiling for exact/NumPy verification.
 
 ---
 
 ## Problem Definition
 
-### Standard CVRP Formulation
-
 **Inputs**:
-- $N$ = number of customers (indexed 1 to N; depot is 0)
-- $M$ = number of vehicles
-- $d_{ij}$ = distance from location $i$ to location $j$ (Euclidean, symmetric)
-- $Q$ = vehicle capacity (uniform across all vehicles)
-- $q_i$ = demand at customer $i$ (where $q_0 = 0$ for depot)
 
-**Decision Variables** (Classical TSP/VRP formulation):
-- $x_{ij}^k \in \{0, 1\}$ = 1 if vehicle $k$ travels directly from $i$ to $j$, 0 otherwise
-
-**Objective**:
-$$\text{minimize} \quad \sum_{k=1}^{M} \sum_{i=0}^{N} \sum_{j=0}^{N} d_{ij} \cdot x_{ij}^k$$
+* `N` = number of customers (indexed 1..N; depot is 0)
+* `M` = number of vehicles
+* `d_ij` = Euclidean distance from location `i` to location `j`
+* `Q` = vehicle capacity (uniform across all vehicles)
+* `q_i` = demand at customer `i` (`q_0 = 0` for depot)
 
 **Constraints**:
 
-1. **Degree Constraint (each customer visited exactly once)**:
-   $$\sum_{k=1}^{M} \sum_{i=0}^{N} x_{ij}^k = 1 \quad \forall j \in \{1, \ldots, N\}$$
-
-2. **Flow Continuity (routing consistency)**:
-   $$\sum_{i=0}^{N} x_{ij}^k = \sum_{j=0}^{N} x_{jl}^k \quad \forall k, j \in \{0, \ldots, N\}$$
-
-3. **Capacity Constraint (total demand per vehicle)**:
-   $$\sum_{i=0}^{N} \sum_{j=0}^{N} q_i \cdot x_{ij}^k \leq Q \quad \forall k$$
-
-4. **Subtour Elimination (Miller-Tucker-Zemlin, MTZ)**:
-   $$u_i - u_j + (N+1) \cdot x_{ij}^k \leq N \quad \forall i,j,k \text{ with } i,j \in \{1, \ldots, N\}, i \neq j$$
-   where $u_i$ are continuous auxiliary variables (order of visit).
+1. Every customer visited exactly once.
+2. Total demand per vehicle `<= Q` (unused vehicles allowed with zero load).
+3. Each vehicle's route is a single tour starting/ending at the depot
+   (no subtours).
+4. Flow conservation / depot return (each vehicle that leaves the depot
+   returns to it).
 
 ---
 
-## QUBO Formulation
+## The Full Edge-Based CVRP QUBO (why it explodes)
 
-### Standard QUBO Form
-
-A QUBO is an unconstrained binary optimization problem of the form:
-
-$$\text{minimize} \quad E(x) = \sum_{i} a_i x_i + \sum_{i<j} b_{ij} x_i x_j$$
-
-where $x_i \in \{0, 1\}$ are binary variables, and $a_i$, $b_{ij}$ are real coefficients.
-
-### CVRP-to-QUBO Mapping
-
-We map CVRP constraints into QUBO penalty terms using the standard constrained-to-unconstrained conversion:
-
-$$E_{\text{QUBO}} = E_{\text{distance}} + \lambda_1 E_{\text{visit-once}} + \lambda_2 E_{\text{capacity}} + \lambda_3 E_{\text{subtour}}$$
-
-Each penalty term is a quadratic function of binary variables, designed so that **infeasible solutions incur high energy penalties**.
-
----
-
-### 1. Distance Objective (Exact Transfer)
-
-The travel distance objective transfers directly to QUBO:
-
-$$E_{\text{distance}} = \sum_{k=1}^{M} \sum_{i=0}^{N} \sum_{j=0}^{N} d_{ij} \cdot x_{ij}^k$$
-
-**Linear coefficient** (absorbed into QUBO diagonal):
-$$a_{ij,k} = d_{ij} \quad \text{for all } i, j, k$$
-
----
-
-### 2. Visit-Once Constraint
-
-Each customer must be visited exactly once by exactly one vehicle:
-
-$$\sum_{k=1}^{M} \sum_{i=0}^{N} x_{ij}^k = 1 \quad \forall j \in \{1, \ldots, N\}$$
-
-**Penalty encoding** (quadratic):
-
-For each customer $j$, define:
-$$s_j = \sum_{k=1}^{M} \sum_{i=0}^{N} x_{ij}^k$$
-
-We penalize deviations from $s_j = 1$:
-
-$$E_{\text{visit-once}} = \lambda_1 \sum_{j=1}^{N} (s_j - 1)^2$$
-
-Expanding the square:
-$$(s_j - 1)^2 = s_j^2 - 2s_j + 1 = \left(\sum_{i,k} x_{ij}^k\right)^2 - 2\sum_{i,k} x_{ij}^k + 1$$
-
-The quadratic term becomes:
-$$\left(\sum_{i,k} x_{ij}^k\right)^2 = \sum_{i,k} x_{ij}^k + 2\sum_{i<i', k,k'} x_{ij}^k x_{i'j}^{k'}$$
-
-(using $x^2 = x$ for binary variables)
-
-**QUBO coefficients**:
-- **Linear**: $a_{ij,k} \gets a_{ij,k} - 2\lambda_1$
-- **Quadratic**: $b_{(ij,k),(i'j,k')} \gets 2\lambda_1$ for all pairs $(i,k) \neq (i',k')$ with same $j$
-
----
-
-### 3. Capacity Constraint
-
-Each vehicle cannot exceed capacity $Q$:
-
-$$\sum_{i=0}^{N} \sum_{j=0}^{N} q_i \cdot x_{ij}^k \leq Q \quad \forall k$$
-
-**Penalty encoding** (soft constraint via penalty):
-
-For each vehicle $k$, define total demand:
-$$d_k = \sum_{i=0}^{N} \sum_{j=0}^{N} q_i \cdot x_{ij}^k$$
-
-Penalize when $d_k > Q$:
-
-$$E_{\text{capacity}} = \lambda_2 \sum_{k=1}^{M} \max(0, d_k - Q)^2$$
-
-Rewrite as exact quadratic (using slack variables or reformulation):
-
-$$E_{\text{capacity}} = \lambda_2 \sum_{k=1}^{M} \left( \sum_{i,j} q_i \cdot x_{ij}^k - Q \right)^2$$
-
-Expanding:
-$$= \lambda_2 \sum_{k} \left[ \left(\sum_{i,j} q_i x_{ij}^k\right)^2 - 2Q\sum_{i,j} q_i x_{ij}^k + Q^2 \right]$$
-
-**QUBO coefficients**:
-- **Linear**: $a_{ij,k} \gets a_{ij,k} - 2\lambda_2 Q q_i$
-- **Quadratic**: $b_{(ij,k),(i'j',k)} \gets 2\lambda_2 q_i q_{i'}$ for all pairs in same vehicle $k$
-
----
-
-### 4. Subtour Elimination (MTZ Formulation)
-
-Classical MTZ uses continuous auxiliary variables $u_i$:
-$$u_i - u_j + (N+1) x_{ij}^k \leq N \quad \forall i,j,k$$
-
-**Binary encoding** (alternative: Big-M reformulation):
-
-Since $u_i$ are continuous, we discretize into binary variables $v_{it}$ where $t \in \{1, \ldots, N\}$ represents visit order:
-
-$$u_i = \sum_{t=1}^{N} t \cdot v_{it}$$
-
-Constraints become:
-1. Order assignment: $\sum_t v_{it} = 1$ for each $i$ (each customer visited in exactly one position)
-2. Order enforcement: If $x_{ij}^k = 1$, then position$(i) <$ position$(j)$ (unless $j = 0$, the depot)
-
-**Penalty formulation** (quadratic):
-
-$$E_{\text{subtour}} = \lambda_3 \sum_{i=1}^{N} \left( \sum_t v_{it} - 1 \right)^2 + \lambda_3 \sum_{i,j \neq 0, k} x_{ij}^k \cdot (\text{position}(j) - \text{position}(i) - 1)^2$$
-
-This is complex; **simpler alternative**: Use flow-based MTZ reformulation (see below).
-
----
-
-### 5. Flow-Based MTZ (Preferred for QUBO)
-
-**Concept**: Assign a "cumulative flow" variable $f_{ij}^k$ representing units of flow from depot through $i$ to $j$ on vehicle $k$.
-
-**Flow conservation**:
-$$\sum_i f_{ij}^k = q_j \sum_i x_{ij}^k \quad \forall j \neq 0, k$$
-
-This implicitly prevents subtours: if there's a subtour not including the depot, flow conservation is violated.
-
-**Penalty encoding** (quadratic):
-
-For each $(i,j,k)$ pair:
-$$E_{\text{flow}} = \lambda_3 \sum_{i,j,k} \left( f_{ij}^k - q_j \cdot x_{ij}^k \right)^2$$
-
-This requires continuous variables $f_{ij}^k$, which must be **discretized to binary** for QUBO.
-
----
-
-## Constraint Encoding
-
-### Complete QUBO Expression
-
-Combining all terms:
-
-$$E_{\text{QUBO}} = \underbrace{\sum_{i,j,k} d_{ij} x_{ij}^k}_{\text{Distance}} + \underbrace{\lambda_1 \sum_{j} (s_j - 1)^2}_{\text{Visit-once}} + \underbrace{\lambda_2 \sum_k (d_k - Q)^2}_{\text{Capacity}} + \underbrace{\lambda_3 E_{\text{MTZ}}}_{\text{Subtour}}$$
-
-Expanding quadratic terms yields standard QUBO form:
-
-$$E_{\text{QUBO}} = \sum_{\text{(linear terms)}} a_i x_i + \sum_{\text{(quadratic terms)}} b_{ij} x_i x_j$$
-
-### Penalty Weight Selection
-
-Penalty weights $\lambda_1, \lambda_2, \lambda_3$ must be chosen so that:
-1. **Feasible solutions** have lower energy than infeasible ones
-2. **Infeasibility margins** are proportional to constraint violations
-3. **Numerical stability**: Weights should not differ by more than 1-2 orders of magnitude
-
-**Initial Heuristic** (before calibration):
-
-$$\lambda_1 = 10 \cdot \max_i d_{ij} \quad \text{(penalize constraint violations by 10× max distance)}$$
-$$\lambda_2 = 10 \cdot \max_i d_{ij}$$
-$$\lambda_3 = 10 \cdot \max_i d_{ij}$$
-
-Then calibrate (see Section 5).
-
----
-
-## Penalty Weight Calibration
-
-### Objective
-
-Find $(\lambda_1, \lambda_2, \lambda_3)$ such that:
-- **Feasible solutions** are lower energy than slightly infeasible ones
-- **Ground state** (minimal QUBO energy) is feasible and matches classical optimum
-
-### Calibration Method
-
-**Grid search** over penalty weight ranges:
+The textbook edge-based formulation uses binary variables
 
 ```
-for λ₁ in [1×M, 10×M, 100×M, 1000×M]:
-  for λ₂ in [1×M, 10×M, 100×M, 1000×M]:
-    for λ₃ in [1×M, 10×M, 100×M, 1000×M]:
-      # Solve QUBO exactly (N≤10)
-      E_min = solve_exact_qubo(E_QUBO)
-      solution = extract_binary_solution()
-      
-      # Check feasibility
-      if is_feasible(solution):
-        gap = (E_min - E_classical) / E_classical
-        record(λ₁, λ₂, λ₃, E_min, gap)
+x_{ij}^k = 1 if vehicle k travels directly from i to j, else 0
 ```
 
-**Success criteria**: Ground state must be feasible for 90%+ of test instances (N=5-10).
+for all `i, j in 0..N` and `k in 0..M-1`, excluding self-loops.
 
-**Output**: Recommended $(\lambda_1, \lambda_2, \lambda_3)$ tuples ranked by gap.
+### Variable count
+
+Routing variables: `(N+1) * N * M` (directed edges, excluding the N+1 depot/self
+loops per vehicle).
+
+| N | M | Routing vars `~(N+1)*N*M` |
+|---|---|---------------------------|
+| 3 | 2 | 24 |
+| 4 | 2 | 40 |
+| 5 | 2 | 60 |
+
+Plus subtour-elimination / flow-conservation auxiliary variables (MTZ
+`u_i` discretized to `N` binaries per customer, or flow variables per edge),
+pushing the count well beyond 24 even for N=3, M=2.
+
+### Energy
+
+```
+E = E_distance + lambda1 * E_visit_once + lambda2 * E_capacity + lambda3 * E_subtour
+```
+
+* **Distance**: `sum_{k,i,j} d_ij * x_{ij}^k`
+* **Visit-once** (each customer entered exactly once):
+  `lambda1 * sum_j (sum_{k,i} x_{ij}^k - 1)^2`
+  — note the correct linear term is **-lambda1** (not -2*lambda1); expanding
+  `(s_j - 1)^2 = sum x + 2 sum_{pairs} x x - 2 sum x + 1` gives linear
+  coefficient `(1 - 2) * lambda1 = -lambda1`.
+* **Capacity** (inequality `<= Q`, not equality `== Q`):
+  must use slack variables: `sum_i q_i * y_{i,k} + slack_k == Q`, with
+  `slack_k` binary-encoded. Writing `(d_k - Q)^2` without slack turns `<= Q`
+  into `== Q`, wrongly penalizing underloaded/empty trucks. The diagonal term
+  is `q_i^2`, not `q[i]`.
+* **Subtour / flow**: flow conservation and depot-return constraints must be
+  encoded explicitly; a flat `0.1 * lambda3` surcharge on customer-to-customer
+  edges does not enforce them.
+
+### Qubit-count analysis
+
+For N=3, M=2 the routing variables alone are 24. Add MTZ visit-order binaries
+(up to N per customer = 6 more) and flow variables, and the total exceeds
+24–30 qubits. `2^24 ≈ 16.7M` bitstrings is at the very edge of exact NumPy
+enumeration, and `2^30 ≈ 1.1B` is intractable — ruling out exact ground-state
+verification and local QAOA simulation for anything beyond trivial sizes.
+
+**Target ceiling**: 16–20 qubits for exact verification. That bound is what
+motivates the decomposed formulations below (RouteQUBOBuilder at `N_c^2`
+qubits, plus clustering), rather than the monolithic edge QUBO.
 
 ---
 
-## Implementation Strategy
+## RouteQUBOBuilder: Position-Based Single-Vehicle TSP
 
-### Phase 1: Builder Class (M2.1)
+File: `q_route/qubo/route_qubo.py` — class `RouteQUBOBuilder`.
 
-**File**: `q_route/qubo/builder.py`
+### Encoding
 
-```python
-class CVRPQUBOBuilder:
-    def __init__(self, instance: CVRPInstance):
-        self.instance = instance
-        self.N = instance.n_customers
-        self.M = instance.num_vehicles
-        self.Q = instance.vehicle_capacity
-        self.d = instance.distance_matrix
-        self.q = [0] + [instance.customers[i].demand for i in range(self.N)]
-    
-    def build_qubo(self, λ1=None, λ2=None, λ3=None):
-        """
-        Returns:
-        - Q: dict or sparse matrix, Q[i][j] = coefficient for x_i * x_j
-        - offset: constant energy offset
-        """
-        # Determine weights
-        λ1, λ2, λ3 = self._calibrate_weights(λ1, λ2, λ3)
-        
-        # Build QUBO matrix
-        Q = {}
-        offset = 0
-        
-        # Distance objective
-        for k, i, j in self._all_edges():
-            Q[(var(i,j,k), var(i,j,k))] = self.d[i][j]
-        
-        # Visit-once constraints
-        for j in range(1, self.N+1):
-            # (s_j - 1)^2 penalty
-            ...
-        
-        # Capacity constraints
-        for k in range(self.M):
-            # (d_k - Q)^2 penalty
-            ...
-        
-        # Subtour elimination
-        for k, i, j in self._all_edges():
-            # MTZ penalty
-            ...
-        
-        return Q, offset
-    
-    def _calibrate_weights(self, λ1, λ2, λ3):
-        """Auto-calibrate if not provided"""
-        M = max(self.d[i][j] for i in range(self.N+1) for j in range(self.N+1))
-        return (λ1 or 10*M, λ2 or 10*M, λ3 or 10*M)
+Binary variables `x_{i,p} in {0, 1}` = 1 if customer `i` (subset index
+`0..N_c-1`) is placed at position `p` (`0..N_c-1`) in the route.
+
+Route: `0 (depot) -> route[0] -> route[1] -> ... -> route[N_c-1] -> 0 (depot)`.
+
+The depot (node 0) is fixed at the start and end; it is **not** a decision
+variable.
+
+**Qubit count**: `N_c^2` — 4 (N_c=2), 9 (N_c=3), 16 (N_c=4). N_c=5 gives 25,
+exceeding the 20-qubit exact-solver ceiling.
+
+### Energy
+
+```
+E(x) = E_distance(x) + A * E_onehot(x)
 ```
 
-### Phase 2: Exact QUBO Solver (M2.2)
+#### Distance objective (exact transfer)
 
-**File**: `q_route/qubo/exact_solver.py`
+* Depot -> first customer (position 0):  `d[0, cust_i] * x_{i,0}`
+* Consecutive hops (position p -> p+1):
+  `d[cust_i, cust_j] * x_{i,p} * x_{j,p+1}`  for `i != j`
+* Last customer (position N_c-1) -> depot: `d[cust_i, 0] * x_{i,N_c-1}`
 
-Classical exact solver for QUBO (brute-force for N≤10, or use scipy.optimize for larger):
+#### One-hot constraints
 
-```python
-class ExactQUBOSolver:
-    def solve_exact(self, Q: dict, offset: float) -> Tuple[dict, float]:
-        """
-        Brute-force enumeration of all 2^n binary assignments.
-        Returns: (solution_dict, min_energy)
-        """
-        # For N≤10: enumerate all 2^(N*M) assignments (tractable)
-        # For N>10: use continuous relaxation + rounding
-        ...
+**(a) Row** — each customer visited exactly once: `sum_p x_{i,p} = 1`
+
+```
+A * (sum_p x_{i,p} - 1)^2
+= A * [ sum_p x_{i,p} + 2*sum_{p<p'} x_{i,p} x_{i,p'} - 2*sum_p x_{i,p} + 1 ]
+= A * [ -sum_p x_{i,p} + 2*sum_{p<p'} x_{i,p} x_{i,p'} + 1 ]
 ```
 
-### Phase 3: Validation Tests (M2.3)
+* Linear: **-A** per variable `x_{i,p}`
+* Quadratic: **+2A** per pair `(x_{i,p}, x_{i,p'})`
+* Offset: **+A** per customer
 
-**File**: `tests/test_qubo.py`
+**(b) Column** — each position filled exactly once: `sum_i x_{i,p} = 1`
 
-- 20+ tests covering:
-  - QUBO builds for N=3,4,5,10
-  - Exact solver recovers classical optimum
-  - Feasible ground states for all N≤10 test instances
-  - Penalty weight grid search completes
-  - Solution conversion (QUBO binary → CVRP routes)
+Same structure: linear **-A**, quadratic **+2A**, offset **+A** per position.
+
+### Penalty calibration
+
+`A` is auto-calibrated to `max_tour_length + 1`, where `max_tour_length` is a
+rigorous upper bound on any feasible tour (N_c * max_edge + 2 * max_depot_edge).
+Since `A` exceeds any feasible tour length, **no infeasible bitstring can ever
+beat a feasible tour**, so the QUBO ground state is guaranteed to be a valid
+permutation when `A` is at least this value.
+
+### Strict decoder
+
+`decode(bits)` checks the **entire bitstring**:
+
+1. Every variable present and binary (no stray / missing bits).
+2. Every row sums to exactly 1.
+3. Every column sums to exactly 1.
+
+If valid, builds `depot -> customers in position order -> depot` and validates
+via `q_route.env.validate_solution()` (coverage + capacity). Returns a
+`CVRPSolution` or `None`.
 
 ---
 
-## Validation & Testing
+## CapacityClusterQUBOBuilder: Capacity-Constrained Clustering
 
-### Test Instances
+File: `q_route/qubo/cluster_qubo.py` — class `CapacityClusterQUBOBuilder`.
 
-Use existing benchmark instances from `results/classical_benchmarks.csv`:
-- N = 3, 4, 5 (all exactly solvable)
-- 3 seeds each
-- Known optimal distances from BruteForce solver
+### Encoding
 
-### Success Criteria
+Assignment variables `y_{i,k} in {0, 1}` = 1 if customer `i` assigned to
+vehicle `k` (`0..M-1`). **N*M qubits.**
 
-For Milestone 2 completion:
+To encode the inequality `load_k <= Q` as an exact equality, add binary-encoded
+slack bits per vehicle:
 
-| Criterion | Target |
-|-----------|--------|
-| QUBO builds for all N≤10 | ✅ 100% |
-| Ground state is feasible | ✅ 90%+ |
-| Ground state matches classical optimum | ✅ 100% (N≤8 BF, N=9-10 ORTools) |
-| Penalty weight grid search completes | ✅ <1 minute for N≤10 |
-| All 20+ QUBO tests pass | ✅ 100% |
+```
+sum_i q_i * y_{i,k} + slack_k == Q
+slack_k = sum_b 2^b * s_{k,b}
+```
 
-### Expected Deliverables
+**Qubit count**: `N*M + M * slack_bits`, where `slack_bits` is the number of
+bits needed to represent `0..scaled_Q`.
 
-1. **Code**: `q_route/qubo/builder.py`, `q_route/qubo/exact_solver.py`
-2. **Tests**: `tests/test_qubo.py` (20+ tests, all passing)
-3. **Documentation**: This file + inline docstrings
-4. **Artifacts**: 
-   - `results/qubo_calibration_grid.csv` (penalty weight search results)
-   - `results/qubo_validation_results.json` (instance-by-instance comparison)
+#### Demand/capacity GCD scaling
+
+To minimize slack qubits, demands and capacity are scaled by their GCD `g`:
+
+```
+scaled_Q = Q / g
+scaled_q_i = q_i / g
+```
+
+This reduces `slack_bits = ceil(log2(scaled_Q + 1))`.
+
+### Energy
+
+```
+E(y, s) = B * E_assignment + C * E_capacity + w * E_proximity
+```
+
+**Assignment** (each customer to exactly one vehicle):
+
+```
+B * sum_i (sum_k y_{i,k} - 1)^2
+= B * sum_i [ -sum_k y_{i,k} + 2*sum_{k<k'} y_{i,k} y_{i,k'} + 1 ]
+```
+* Linear: **-B**, quadratic: **+2B**, offset: **+B** per customer.
+
+**Capacity** (exact inequality via slack):
+
+```
+C * sum_k (sum_i scaled_q_i * y_{i,k} + slack_k - scaled_Q)^2
+```
+
+Expands to linear terms in `y` and `s`, quadratic `y-y`, `y-s`, and `s-s`
+terms, plus offset `C * scaled_Q^2` per vehicle.
+
+**Proximity objective** (customer-to-depot + pairwise same-vehicle distance):
+
+* `w * d[0,i] * y_{i,k}` (linear)
+* `w * d[i,j] * y_{i,k} * y_{j,k}` for `i < j` (quadratic)
+
+### Strict decoder
+
+`decode(bits)` checks every variable present/binary/no strays, verifies each
+customer assigned to exactly one vehicle, and checks `d_k <= Q` for every
+vehicle (unused/empty vehicles allowed with zero load and zero capacity
+penalty). Overloaded assignments are rejected. Validates via
+`validate_solution()`.
+
+---
+
+## QUBO <-> Ising Conversion
+
+File: `q_route/qubo/ising.py` — `qubo_to_ising`, `evaluate_ising`,
+`ising_to_pauli_terms`, `x_to_z`, `z_to_x`.
+
+### Mapping
+
+Using the spin-binary substitution `x_i = (1 - Z_i) / 2`, a QUBO
+
+```
+E(x) = sum_i a_i x_i + sum_{i<j} b_ij x_i x_j + offset
+```
+
+maps to the Ising Hamiltonian
+
+```
+E(Z) = sum_i h_i Z_i + sum_{i<j} J_ij Z_i Z_j + ising_offset
+```
+
+with:
+
+```
+h_i         = -a_i / 2 - sum_{j in N(i)} b_ij / 4
+J_ij        = b_ij / 4
+ising_offset = offset + sum_i a_i / 2 + sum_{i<j} b_ij / 4
+```
+
+Diagonal quadratics `b_ii x_i^2 = b_ii x_i` are folded into the linear term.
+
+### Output
+
+* `h`: {qubit_index: linear Z coefficient}
+* `J`: {(i, j): ZZ coefficient}, i < j
+* `ising_offset`: constant shift
+
+`ising_to_pauli_terms(n_qubits, h, J, ising_offset)` returns Qiskit-2.x-ready
+`(pauli_string, coeff)` tuples consumable by `SparsePauliOp.from_list` once
+Qiskit is added (the module itself imports neither Qiskit nor SciPy).
+
+The conversion is **energy-exact**: `evaluate_ising(h, J, offset, z)` equals
+`qubo_energy(Q, offset, x)` (with `z = 1 - 2x`) across all `2^n` bitstrings,
+verified to `< 1e-9` max error in tests.
+
+---
+
+## Exact Solver & Validation
+
+File: `q_route/qubo/exact_solver.py` — class `ExactQUBOSolver`.
+
+Vectorized NumPy exact solver enumerating all `2^n` bitstrings in chunks
+(`chunk_size` bounds memory). Practical limit `n <= 20` (~1M bitstrings).
+Returns the ground-state bitstring, minimum energy, and top-k lowest-energy
+states. **Zero SciPy dependency** — pure NumPy.
+
+### Validation approach
+
+Ground-state verification is performed against Milestone 1's
+`q_route.solvers.classical.BruteForceSolver` on real `CVRPInstance` problems:
+
+* `RouteQUBOBuilder` ground state matches `BruteForceSolver` optimal distance
+  (within `1e-6`) for N_c = 2, 3, 4 (4, 9, 16 qubits) across multiple seeds,
+  and every result passes `validate_solution()`.
+* Every infeasible bitstring has strictly higher energy than the optimal
+  feasible route (the feasible optimum is the unique ground state).
+* `CapacityClusterQUBOBuilder` ground state satisfies `d_k <= Q`, gives zero
+  capacity penalty to valid underloaded/empty trucks, and strictly penalizes
+  overloaded assignments.
+* `qubo_to_ising` matches QUBO energy across all `2^n` bitstrings
+  (max error < 1e-9).
+
+---
+
+## Test Results
+
+```
+$ pytest -v
+101 passed
+```
+
+Breakdown:
+
+| Suite | Tests | Status |
+|-------|-------|--------|
+| Milestone 1 (env + classical solvers) | 84 | passed |
+| Milestone 2 QUBO | 17 | passed |
+| **Total** | **101** | **passed** |
+
+Qubit counts tested in `RouteQUBOBuilder`:
+* N_c = 2 → **4 qubits**
+* N_c = 3 → **9 qubits**
+* N_c = 4 → **16 qubits** (upper ceiling for exact verification)
+
+Verified optimality gap against `BruteForceSolver`: **0.0** (within `1e-6`)
+on all 9 single-vehicle instances (3 sizes × 3 seeds). Every infeasible
+bitstring strictly above the feasible optimum.
 
 ---
 
 ## References
 
-- **Miller-Tucker-Zemlin (MTZ)**: Miller, C. E., Tucker, A. W., & Zemlin, R. A. (1960). "Integer programming formulation of traveling salesman problem"
-- **QUBO Formulations**: Lucas, A. (2014). "Ising formulations of many NP problems"
-- **QAOA for CVRP**: Hadfield, S., et al. (2019). "From the Ising Model to QAOA"
-
----
-
-**Document Status**: ✅ Complete for Milestone 2 implementation  
-**Next Step**: Implement `CVRPQUBOBuilder` and exact solver (M2.1–M2.3)
+* Lucas, A. (2014). "Ising formulations of many NP problems."
+* Miller, C. E., Tucker, A. W., & Zemlin, R. A. (1960). MTZ subtour elimination.
+* Hadfield, S., et al. (2019). "From the Ising Model to QAOA."

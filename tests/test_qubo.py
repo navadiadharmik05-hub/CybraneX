@@ -1,374 +1,352 @@
 """
-Comprehensive test suite for QUBO module (Milestone 2).
+tests/test_qubo: Comprehensive verification of the rebuilt Milestone 2 QUBO module.
 
-Tests cover:
-1. QUBO builder: construction for small instances (N=3,4,5,10)
-2. QUBO structure: linear/quadratic terms, penalties, offsets
-3. Exact solver: simple toy problems only (brute-force on N≤20 variables)
-4. Validation: builder output structure and consistency
-5. Penalty terms: structure and weight scaling
+Covers (per spec):
+  1. RouteQUBOBuilder exact ground state matches BruteForceSolver optimal
+     distance (within 1e-6) on random single-vehicle instances for N_c = 2, 3, 4
+     (up to 16 qubits), and each result passes validate_solution().
+  2. Every infeasible bitstring has strictly higher energy than the optimal
+     feasible route (ground state is the unique feasible optimum).
+  3. CapacityClusterQUBOBuilder exact ground state satisfies d_k <= Q, gives
+     zero capacity penalty to valid underloaded/empty trucks, and strictly
+     penalizes overloaded assignments.
+  4. qubo_to_ising matches QUBO energy across all 2^n bitstrings on small
+     instances (max error < 1e-9).
 
-NOTE: Full exact solver validation on CVRP instances deferred to M2.4 calibration phase
-(brute-force enumeration on CVRP QUBO is computationally expensive; use classical exact solver)
+Zero new dependencies: pure NumPy + q_route.env / q_route.solvers.classical.
 """
 
-import pytest
-from q_route.env import CVRPGenerator, CVRPInstance, CVRPSolution, validate_solution
-from q_route.qubo import CVRPQUBOBuilder, QUBOConfig, ExactQUBOSolver
-from q_route.solvers import BruteForceSolver
 import numpy as np
+import pytest
+
+from q_route.env import (
+    CVRPInstance,
+    CVRPGenerator,
+    Customer,
+    Depot,
+    validate_solution,
+)
+from q_route.qubo import (
+    CapacityClusterQUBOBuilder,
+    ExactQUBOSolver,
+    RouteQUBOBuilder,
+    evaluate_ising,
+    qubo_to_ising,
+    x_to_z,
+)
+from q_route.qubo.ising import qubo_energy
+from q_route.solvers import BruteForceSolver
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
 
 
-class TestQUBOBuilder:
-    """Test QUBO builder construction."""
-
-    def test_qubo_builder_init(self):
-        """Test builder initialization."""
-        instance = CVRPGenerator.generate_random(n_customers=3, num_vehicles=2,
-                                                 vehicle_capacity=350, seed=42)
-        builder = CVRPQUBOBuilder(instance)
-
-        assert builder.N == 3
-        assert builder.M == 2
-        assert builder.Q_cap == 350
-        assert len(builder.d) == 4  # (N+1) x (N+1)
-        assert len(builder.q) == 4  # (N+1) demands
-
-    def test_qubo_builder_edges(self):
-        """Test edge enumeration."""
-        instance = CVRPGenerator.generate_random(n_customers=3, num_vehicles=2,
-                                                 vehicle_capacity=350, seed=42)
-        builder = CVRPQUBOBuilder(instance)
-
-        edges = builder.all_edges()
-
-        # Expected: (N+1)² * M - M (excluding self-loops)
-        # = (4² * 2) - 2 = 30
-        n_total_nodes = instance.n_customers + 1
-        expected = n_total_nodes * n_total_nodes * instance.num_vehicles - n_total_nodes * instance.num_vehicles
-        assert len(edges) == expected
-
-        # Check no self-loops
-        for i, j, k in edges:
-            assert i != j
-
-    def test_qubo_builder_small_instance(self):
-        """Test QUBO builds for small instance (N=3)."""
-        instance = CVRPGenerator.generate_random(n_customers=3, num_vehicles=2,
-                                                 vehicle_capacity=350, seed=42)
-        builder = CVRPQUBOBuilder(instance)
-        config = QUBOConfig(lambda1=100, lambda2=100, lambda3=100)
-
-        Q, offset = builder.build_qubo(config)
-
-        # Check QUBO structure
-        assert isinstance(Q, dict)
-        assert isinstance(offset, (int, float))
-        assert len(Q) > 0  # Should have at least distance terms
-
-        # Check keys are either 3-tuples (linear) or 2-tuples of 3-tuples (quadratic)
-        for key in Q.keys():
-            if isinstance(key, tuple) and len(key) == 2:
-                # Quadratic term: both elements should be 3-tuples
-                assert isinstance(key[0], tuple) and len(key[0]) == 3
-                assert isinstance(key[1], tuple) and len(key[1]) == 3
-            else:
-                # Linear term: should be 3-tuple
-                assert isinstance(key, tuple) and len(key) == 3
-
-    def test_qubo_auto_calibration(self):
-        """Test automatic weight calibration."""
-        instance = CVRPGenerator.generate_random(n_customers=3, num_vehicles=2,
-                                                 vehicle_capacity=350, seed=42)
-        builder = CVRPQUBOBuilder(instance)
-        config = QUBOConfig()  # No weights specified
-
-        Q, offset = builder.build_qubo(config)
-
-        # Should have built successfully
-        assert len(Q) > 0
-        assert isinstance(offset, (int, float))
-
-    def test_qubo_multiple_sizes(self):
-        """Test QUBO builds for N=3,4,5."""
-        for n in [3, 4, 5]:
-            instance = CVRPGenerator.generate_random(n_customers=n, num_vehicles=2,
-                                                     vehicle_capacity=350, seed=42)
-            builder = CVRPQUBOBuilder(instance)
-            config = QUBOConfig(lambda1=100, lambda2=100, lambda3=100)
-
-            Q, offset = builder.build_qubo(config)
-
-            assert len(Q) > 0, f"QUBO empty for N={n}"
-            assert offset >= 0, f"Offset negative for N={n}"
-
-    def test_qubo_deterministic(self):
-        """Test that QUBO construction is deterministic."""
-        instance = CVRPGenerator.generate_random(n_customers=3, num_vehicles=2,
-                                                 vehicle_capacity=350, seed=42)
-        config = QUBOConfig(lambda1=100, lambda2=100, lambda3=100)
-
-        builder = CVRPQUBOBuilder(instance)
-
-        Q1, offset1 = builder.build_qubo(config)
-        Q2, offset2 = builder.build_qubo(config)
-
-        # Same QUBO should be produced
-        assert offset1 == offset2
-        assert len(Q1) == len(Q2)
-
-        # Compare key-by-key (allowing for floating point tolerance)
-        for key in Q1:
-            assert key in Q2
-            assert abs(Q1[key] - Q2[key]) < 1e-10
+def _single_vehicle_instance(n_customers: int, seed: int, capacity: int = 350):
+    """Random single-vehicle (num_vehicles=1) CVRP instance."""
+    return CVRPGenerator.generate_random(
+        n_customers=n_customers,
+        num_vehicles=1,
+        vehicle_capacity=capacity,
+        distribution="uniform",
+        seed=seed,
+    )
 
 
-class TestExactQUBOSolver:
-    """Test exact QUBO solver on small toy problems only."""
+def _bruteforce_optimal_distance(instance) -> float:
+    """Optimal single-vehicle TSP distance via BruteForceSolver (num_vehicles=1)."""
+    sol = BruteForceSolver(max_customers=8).solve(instance)
+    assert sol.is_feasible, f"BruteForce infeasible on {instance.name}"
+    return float(sol.total_distance)
 
-    def test_solver_init(self):
-        """Test solver initialization."""
-        solver = ExactQUBOSolver(verbose=True)
-        assert solver.verbose is True
 
-        solver2 = ExactQUBOSolver()
-        assert solver2.verbose is False
+# --------------------------------------------------------------------------- #
+# Test 1: RouteQUBOBuilder ground state == BruteForce optimal
+# --------------------------------------------------------------------------- #
+class TestRouteQUBOOptimality:
+    """RouteQUBOBuilder exact ground state vs BruteForceSolver."""
 
-    def test_qubo_evaluation_simple(self):
-        """Test QUBO energy evaluation on tiny problem."""
-        # Simple 2-variable QUBO: E = x₁ + 2x₂ + x₁x₂
+    @pytest.mark.parametrize("n_customers", [2, 3, 4])
+    @pytest.mark.parametrize("seed", [42, 123, 2024])
+    def test_ground_state_matches_bruteforce(self, n_customers, seed):
+        instance = _single_vehicle_instance(n_customers, seed)
+        builder = RouteQUBOBuilder(instance)
+        solution, min_energy, _ = builder.solve()
+
+        assert solution is not None, (
+            f"RouteQUBOBuilder returned None for N_c={n_customers} seed={seed}"
+        )
+        assert solution.is_feasible
+        assert solution.total_distance > 0
+
+        optimal = _bruteforce_optimal_distance(instance)
+        assert abs(solution.total_distance - optimal) <= 1e-6, (
+            f"N_c={n_customers} seed={seed}: QUBO {solution.total_distance:.6f} "
+            f"!= BruteForce optimal {optimal:.6f}"
+        )
+
+        # validate_solution already passed inside decode; re-assert explicitly.
+        ok, violations, _, _ = validate_solution(instance, solution.routes)
+        assert ok, f"Solution failed validate_solution: {violations}"
+
+    def test_reported_qubit_counts(self):
+        """Exact qubit counts tested: N_c=2->4, N_c=3->9, N_c=4->16."""
+        expected = {2: 4, 3: 9, 4: 16}
+        for n_customers, n_qubits in expected.items():
+            instance = _single_vehicle_instance(n_customers, 42)
+            builder = RouteQUBOBuilder(instance)
+            assert builder.N_c * builder.N_c == n_qubits, (
+                f"N_c={n_customers} should use {n_qubits} qubits, "
+                f"got {builder.N_c * builder.N_c}"
+            )
+
+    def test_all_infeasible_strictly_higher_energy(self):
+        """Every infeasible bitstring has energy strictly above the feasible optimum."""
+        for n_customers in [2, 3]:
+            instance = _single_vehicle_instance(n_customers, 7)
+            builder = RouteQUBOBuilder(instance)
+            Q, offset = builder.build_qubo()
+
+            n_vars = builder.N_c * builder.N_c
+            all_vars = sorted(
+                {builder.var_name(i, p) for i in range(builder.N_c) for p in range(builder.N_c)}
+            )
+
+            solver = ExactQUBOSolver()
+            best_bits, min_energy, top_states = solver.solve_exact(
+                Q, offset=offset, var_order=all_vars, top_k=2 ** n_vars
+            )
+
+            feasible_energies = []
+            infeasible_energies = []
+            for bits_dict, energy in top_states:
+                sol = builder.decode(bits_dict)
+                if sol is None:
+                    infeasible_energies.append(energy)
+                else:
+                    feasible_energies.append(energy)
+
+            assert feasible_energies, "No feasible bitstring found"
+            best_feasible = min(feasible_energies)
+            assert abs(best_feasible - min_energy) <= 1e-9, (
+                "Ground state should be the best feasible energy"
+            )
+            for e in infeasible_energies:
+                assert e > best_feasible + 1e-9, (
+                    f"Infeasible bitstring energy {e} not strictly above "
+                    f"feasible optimum {best_feasible}"
+                )
+
+
+# --------------------------------------------------------------------------- #
+# Test 2: CapacityClusterQUBOBuilder capacity feasibility
+# --------------------------------------------------------------------------- #
+class TestCapacityClusterQUBO:
+    """CapacityClusterQUBOBuilder: exact capacity feasibility + penalties."""
+
+    # ------------------------------------------------------------------ #
+    # Fixtures: hand-crafted, provably-feasible instances
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _feasible_instance():
+        """3 customers, demand 30 each, capacity 100, 2 vehicles.
+
+        Feasible: e.g. vehicle 0 takes {1,3} (load 60), vehicle 1 takes {2}
+        (load 30). Total demand 90 <= 2*100.
+        """
+        depot = Depot(x=0.0, y=0.0)
+        customers = [
+            Customer(id=1, x=1.0, y=1.0, demand=30),
+            Customer(id=2, x=2.0, y=0.0, demand=30),
+            Customer(id=3, x=0.0, y=2.0, demand=30),
+        ]
+        return CVRPInstance(
+            name="cluster_feasible",
+            depot=depot,
+            customers=customers,
+            num_vehicles=2,
+            vehicle_capacity=100,
+            seed=42,
+        )
+
+    @staticmethod
+    def _overloadable_instance():
+        """3 customers, demand 60 each, capacity 100, 2 vehicles.
+
+        Putting all 3 on one vehicle = load 180 > 100 (overload). Used only
+        for overload-penalty checks, not ground-state feasibility.
+        """
+        depot = Depot(x=0.0, y=0.0)
+        customers = [
+            Customer(id=1, x=1.0, y=1.0, demand=60),
+            Customer(id=2, x=2.0, y=0.0, demand=60),
+            Customer(id=3, x=0.0, y=2.0, demand=60),
+        ]
+        return CVRPInstance(
+            name="cluster_overloadable",
+            depot=depot,
+            customers=customers,
+            num_vehicles=2,
+            vehicle_capacity=100,
+            seed=42,
+        )
+
+    @staticmethod
+    def _capacity_penalty(builder, bits) -> float:
+        """Compute the capacity-penalty contribution of a bitstring."""
+        penalty = 0.0
+        for k in builder.vehicle_ids:
+            load_scaled = sum(
+                builder.scaled_q[i]
+                for i in builder.customer_ids
+                if bits[builder.y_var(i, k)] == 1
+            )
+            slack = sum(
+                (1 << b) * bits[builder.s_var(k, b)]
+                for b in range(builder.num_slack_bits)
+            )
+            penalty += builder.C * (load_scaled + slack - builder.scaled_Q) ** 2
+        return penalty
+
+    # ------------------------------------------------------------------ #
+    # Tests
+    # ------------------------------------------------------------------ #
+    def test_ground_state_respects_capacity(self):
+        """Exact ground state satisfies d_k <= Q for every vehicle."""
+        instance = self._feasible_instance()
+        builder = CapacityClusterQUBOBuilder(instance)
+        solution, min_energy, _ = builder.solve(top_k=1)
+
+        assert solution is not None, (
+            f"Cluster QUBO ground state must be feasible on {instance.name}"
+        )
+        assert solution.is_feasible
+        for load in solution.vehicle_loads:
+            assert load <= instance.vehicle_capacity, (
+                f"Vehicle load {load} exceeds capacity {instance.vehicle_capacity}"
+            )
+
+    def test_unused_vehicle_zero_penalty(self):
+        """A feasible underloaded assignment (empty other vehicle) has zero capacity penalty."""
+        instance = self._feasible_instance()
+        builder = CapacityClusterQUBOBuilder(instance)
+        Q, offset = builder.build_qubo()
+
+        # All customers on vehicle 0 (load 90 <= 100), vehicle 1 empty (load 0).
+        # Slack per vehicle = Q - load, encoded in binary slack bits.
+        bits = {}
+        for i in builder.customer_ids:
+            for k in builder.vehicle_ids:
+                bits[builder.y_var(i, k)] = 1 if k == 0 else 0
+        for k in builder.vehicle_ids:
+            load = sum(builder.q[i] for i in builder.customer_ids if bits[builder.y_var(i, k)] == 1)
+            slack_needed = instance.vehicle_capacity - load  # == scaled_Q - load_scaled
+            for b in range(builder.num_slack_bits):
+                bits[builder.s_var(k, b)] = (slack_needed // builder.gcd >> b) & 1
+
+        penalty = self._capacity_penalty(builder, bits)
+        assert penalty == 0.0, (
+            f"Feasible underloaded/empty assignment should have zero capacity "
+            f"penalty, got {penalty}"
+        )
+
+    def test_overloaded_assignment_strictly_penalized(self):
+        """An overloaded vehicle assignment has strictly positive capacity penalty."""
+        instance = self._overloadable_instance()
+        builder = CapacityClusterQUBOBuilder(instance)
+        Q, offset = builder.build_qubo()
+
+        # All customers on vehicle 0 (load 180 > 100 -> overload), none on vehicle 1.
+        bits = {}
+        for i in builder.customer_ids:
+            for k in builder.vehicle_ids:
+                bits[builder.y_var(i, k)] = 1 if k == 0 else 0
+        # Slack = 0 (minimum slack) -> maximum positive capacity penalty.
+        for k in builder.vehicle_ids:
+            for b in range(builder.num_slack_bits):
+                bits[builder.s_var(k, b)] = 0
+
+        penalty = self._capacity_penalty(builder, bits)
+        assert penalty > 0, (
+            "Overloaded assignment must incur a strictly positive capacity penalty"
+        )
+
+    def test_decode_rejects_overload(self):
+        """decode() returns None for an overloaded assignment."""
+        instance = self._overloadable_instance()
+        builder = CapacityClusterQUBOBuilder(instance)
+
+        bits = {}
+        for i in builder.customer_ids:
+            for k in builder.vehicle_ids:
+                bits[builder.y_var(i, k)] = 1 if k == 0 else 0
+        for k in builder.vehicle_ids:
+            for b in range(builder.num_slack_bits):
+                bits[builder.s_var(k, b)] = 0
+
+        assert builder.decode(bits) is None, "Overloaded assignment must be rejected by decode"
+
+
+# --------------------------------------------------------------------------- #
+# Test 3: QUBO <-> Ising energy equivalence
+# --------------------------------------------------------------------------- #
+class TestQUBOToIsing:
+    """qubo_to_ising must preserve energy exactly across all bitstrings."""
+
+    def _tiny_qubo(self):
+        """A small synthetic QUBO with linear, quadratic, and offset terms."""
         Q = {
-            (0, 0, 0): 1.0,
-            (1, 0, 0): 2.0,
-            ((0, 0, 0), (1, 0, 0)): 1.0
+            (0,): 1.5,
+            (1,): -2.0,
+            (2,): 0.5,
+            ((0,), (1,)): 3.0,
+            ((1,), (2,)): -1.0,
+            ((0,), (2,)): 0.75,
         }
-        offset = 0.0
+        offset = 4.0
+        return Q, offset
 
-        solver = ExactQUBOSolver()
+    def test_energy_matches_across_all_bitstrings(self):
+        Q, offset = self._tiny_qubo()
+        h, J, ising_offset = qubo_to_ising(Q, offset)
 
-        # x = {all 0}
-        x1 = {(0, 0, 0): 0, (1, 0, 0): 0}
-        E1 = solver._evaluate_qubo(Q, x1, offset)
-        assert E1 == 0.0
+        # Dense qubit index per variable (must match qubo_to_ising's sorted order).
+        all_vars = sorted({v for k in Q for v in (k if isinstance(k[0], tuple) else (k,))})
+        var_to_idx = {v: i for i, v in enumerate(all_vars)}
 
-        # x = {(0,0,0)=1, (1,0,0)=0}
-        x2 = {(0, 0, 0): 1, (1, 0, 0): 0}
-        E2 = solver._evaluate_qubo(Q, x2, offset)
-        assert E2 == 1.0
+        max_error = 0.0
+        n_vars = len(all_vars)
+        for idx in range(1 << n_vars):
+            x = {all_vars[i]: (idx >> i) & 1 for i in range(n_vars)}
+            z = x_to_z(x, var_to_idx)
+            e_qubo = qubo_energy(Q, offset, x)
+            e_ising = evaluate_ising(h, J, ising_offset, z)
+            max_error = max(max_error, abs(e_qubo - e_ising))
 
-        # x = {(0,0,0)=1, (1,0,0)=1}
-        x3 = {(0, 0, 0): 1, (1, 0, 0): 1}
-        E3 = solver._evaluate_qubo(Q, x3, offset)
-        assert E3 == 1.0 + 2.0 + 1.0  # = 4.0
+        assert max_error < 1e-9, f"QUBO/Ising energy mismatch: max error {max_error:.3e}"
 
-    def test_bruteforce_solver_toy(self):
-        """Test brute-force solver on toy problem (2 variables)."""
-        # Minimize: E = x₁ + 2x₂ (ground state at x={0,0})
-        Q = {
-            (0, 0, 0): 1.0,
-            (1, 0, 0): 2.0
-        }
-        offset = 0.0
+    def test_route_qubo_ising_matches(self):
+        """Ising conversion matches QUBO energy on a real RouteQUBO instance (N_c=2)."""
+        instance = _single_vehicle_instance(2, 42)
+        builder = RouteQUBOBuilder(instance)
+        Q, offset = builder.build_qubo()
+        h, J, ising_offset = qubo_to_ising(Q, offset)
 
-        solver = ExactQUBOSolver()
-        active_vars = [(0, 0, 0), (1, 0, 0)]
-        solution, energy = solver.solve_exact_bruteforce(Q, offset, active_vars)
+        # Map (i,p) var-tuples to dense qubit indices 0..N_c^2-1 (sorted order).
+        all_vars = sorted({v for k in Q for v in (k if isinstance(k[0], tuple) else (k,))})
+        var_to_idx = {v: i for i, v in enumerate(all_vars)}
 
-        assert solution[(0, 0, 0)] == 0
-        assert solution[(1, 0, 0)] == 0
-        assert energy == 0.0
+        max_error = 0.0
+        n_vars = len(all_vars)
+        for idx in range(1 << n_vars):
+            bits = {all_vars[i]: (idx >> i) & 1 for i in range(n_vars)}
+            z = x_to_z(bits, var_to_idx)
+            e_qubo = qubo_energy(Q, offset, bits)
+            e_ising = evaluate_ising(h, J, ising_offset, z)
+            max_error = max(max_error, abs(e_qubo - e_ising))
 
-
-class TestQUBOPenalties:
-    """Test penalty term structure in QUBO."""
-
-    def test_distance_objective_present(self):
-        """Test that distance objective is included in QUBO."""
-        instance = CVRPGenerator.generate_random(n_customers=3, num_vehicles=1,
-                                                 vehicle_capacity=350, seed=42)
-        builder = CVRPQUBOBuilder(instance)
-        config = QUBOConfig(lambda1=0, lambda2=0, lambda3=0)
-
-        Q, offset = builder.build_qubo(config)
-
-        # With zero penalties, should only have distance terms
-        # Distance terms are linear (diagonal of QUBO)
-        assert len(Q) > 0, "No distance terms in QUBO"
-
-    def test_visit_once_penalty_structure(self):
-        """Test that visit-once penalty creates quadratic terms."""
-        instance = CVRPGenerator.generate_random(n_customers=3, num_vehicles=1,
-                                                 vehicle_capacity=350, seed=42)
-        builder = CVRPQUBOBuilder(instance)
-        config = QUBOConfig(lambda1=100, lambda2=0, lambda3=0)
-
-        Q, offset = builder.build_qubo(config)
-
-        # With visit-once penalty, should have quadratic terms
-        quadratic_terms = [v for k, v in Q.items() if isinstance(k, tuple) and len(k) == 2]
-        assert len(quadratic_terms) > 0, "No quadratic visit-once penalty terms found"
-        assert offset > 0, "Offset should be positive for visit-once penalties"
-
-    def test_capacity_penalty_structure(self):
-        """Test that capacity penalty creates quadratic terms."""
-        instance = CVRPGenerator.generate_random(n_customers=3, num_vehicles=2,
-                                                 vehicle_capacity=350, seed=42)
-        builder = CVRPQUBOBuilder(instance)
-        config = QUBOConfig(lambda1=0, lambda2=100, lambda3=0)
-
-        Q, offset = builder.build_qubo(config)
-
-        # With capacity penalty, should have terms
-        assert len(Q) > 0, "QUBO empty with capacity penalty"
-        assert offset > 0, "Offset should be positive for capacity penalties"
-
-    def test_weight_scaling_effect(self):
-        """Test that penalty weights scale QUBO coefficients."""
-        instance = CVRPGenerator.generate_random(n_customers=3, num_vehicles=2,
-                                                 vehicle_capacity=350, seed=42)
-        builder = CVRPQUBOBuilder(instance)
-
-        config1 = QUBOConfig(lambda1=100, lambda2=100, lambda3=100)
-        config2 = QUBOConfig(lambda1=200, lambda2=200, lambda3=200)
-
-        Q1, offset1 = builder.build_qubo(config1)
-        Q2, offset2 = builder.build_qubo(config2)
-
-        # Offset should approximately double (penalty weights doubled)
-        # (May not be exact due to penalty structure, but should be closer)
-        assert offset2 > offset1, "Higher weights should give higher offset"
-        assert len(Q2) > 0
-        assert len(Q1) > 0
+        assert max_error < 1e-9, f"RouteQUBO Ising mismatch: max error {max_error:.3e}"
 
 
-class TestQUBOIntegration:
-    """Integration tests combining builder."""
-
-    def test_full_pipeline_n3_builder(self):
-        """Full pipeline: instance → QUBO (builder only)."""
-        instance = CVRPGenerator.generate_random(n_customers=3, num_vehicles=2,
-                                                 vehicle_capacity=350, seed=42)
-
-        # Build QUBO
-        builder = CVRPQUBOBuilder(instance)
-        config = QUBOConfig(lambda1=1000, lambda2=1000, lambda3=100)
-        Q, offset = builder.build_qubo(config)
-
-        # Validate structure
-        assert isinstance(Q, dict)
-        assert isinstance(offset, (int, float))
-        assert len(Q) > 0
-        assert offset >= 0
-
-    def test_qubo_comparison_with_classical(self):
-        """Compare QUBO construction against classical solver setup."""
-        instance = CVRPGenerator.generate_random(n_customers=4, num_vehicles=2,
-                                                 vehicle_capacity=350, seed=42)
-
-        # Classical solution
-        classical_solver = BruteForceSolver()
-        classical_sol = classical_solver.solve(instance)
-
-        # QUBO
-        builder = CVRPQUBOBuilder(instance)
-        Q, offset = builder.build_qubo(QUBOConfig(lambda1=1000, lambda2=1000, lambda3=1000))
-
-        # Both should produce valid results
-        assert classical_sol.total_distance > 0
-        assert len(Q) > 0
-        assert offset >= 0
-
-
-class TestQUBOEdgeCases:
-    """Test edge cases and error handling."""
-
-    def test_single_customer(self):
-        """Test QUBO for N=1 (trivial case)."""
-        instance = CVRPGenerator.generate_random(n_customers=1, num_vehicles=1,
-                                                 vehicle_capacity=350, seed=42)
-        builder = CVRPQUBOBuilder(instance)
-
-        Q, offset = builder.build_qubo(QUBOConfig(lambda1=100, lambda2=100, lambda3=100))
-
-        # Should still build (though trivial)
-        assert isinstance(Q, dict)
-        assert len(Q) >= 0
-
-    def test_many_vehicles(self):
-        """Test QUBO with more vehicles than customers."""
-        instance = CVRPGenerator.generate_random(n_customers=3, num_vehicles=5,
-                                                 vehicle_capacity=350, seed=42)
-        builder = CVRPQUBOBuilder(instance)
-
-        Q, offset = builder.build_qubo(QUBOConfig(lambda1=100, lambda2=100, lambda3=100))
-
-        # Should handle gracefully
-        assert len(Q) > 0
-
-    def test_zero_weights(self):
-        """Test QUBO with zero penalty weights."""
-        instance = CVRPGenerator.generate_random(n_customers=3, num_vehicles=2,
-                                                 vehicle_capacity=350, seed=42)
-        builder = CVRPQUBOBuilder(instance)
-
-        Q, offset = builder.build_qubo(QUBOConfig(lambda1=0, lambda2=0, lambda3=0))
-
-        # Should only have distance objective
-        assert len(Q) > 0
-        assert offset == 0, "Offset should be zero with zero penalties"
-
-    def test_large_weights(self):
-        """Test QUBO with very large penalty weights."""
-        instance = CVRPGenerator.generate_random(n_customers=3, num_vehicles=2,
-                                                 vehicle_capacity=350, seed=42)
-        builder = CVRPQUBOBuilder(instance)
-
-        Q, offset = builder.build_qubo(QUBOConfig(lambda1=1e6, lambda2=1e6, lambda3=1e6))
-
-        # Should handle large numbers gracefully
-        assert len(Q) > 0
-        assert offset >= 0
-
-
-class TestQUBOStructure:
-    """Test internal structure and consistency of QUBO."""
-
-    def test_qubo_symmetry(self):
-        """Test that quadratic terms are properly stored (symmetric structure)."""
-        instance = CVRPGenerator.generate_random(n_customers=3, num_vehicles=1,
-                                                 vehicle_capacity=350, seed=42)
-        builder = CVRPQUBOBuilder(instance)
-
-        Q, offset = builder.build_qubo(QUBOConfig(lambda1=100, lambda2=100, lambda3=100))
-
-        # Check that all keys are tuples with correct structure
-        for key, value in Q.items():
-            assert isinstance(value, (int, float))
-            if isinstance(key, tuple) and len(key) == 2:
-                # Quadratic: tuple of two edge tuples
-                assert isinstance(key[0], tuple) and len(key[0]) == 3
-                assert isinstance(key[1], tuple) and len(key[1]) == 3
-            else:
-                # Linear: single edge tuple
-                assert isinstance(key, tuple) and len(key) == 3
-
-    def test_offset_consistency(self):
-        """Test that offset is consistent with penalty structure."""
-        instance = CVRPGenerator.generate_random(n_customers=3, num_vehicles=2,
-                                                 vehicle_capacity=350, seed=42)
-        builder = CVRPQUBOBuilder(instance)
-
-        config_no_penalty = QUBOConfig(lambda1=0, lambda2=0, lambda3=0)
-        config_with_penalty = QUBOConfig(lambda1=100, lambda2=100, lambda3=100)
-
-        Q1, offset1 = builder.build_qubo(config_no_penalty)
-        Q2, offset2 = builder.build_qubo(config_with_penalty)
-
-        # With penalties, offset should increase
-        assert offset2 >= offset1
-        # With no penalties, offset should be zero
-        assert offset1 == 0
-
-
-if __name__ == '__main__':
-    pytest.main([__file__, '-v', '-x'])
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

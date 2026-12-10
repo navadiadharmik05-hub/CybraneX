@@ -2,8 +2,8 @@
 
 A configurable **Capacitated Vehicle Routing Problem (CVRP)** environment with classical optimization baselines and a framework for quantum QAOA integration.
 
-**Status**: Milestone 1 ✅ Complete (41/41 tests passing)  
-**Next**: Milestone 2 — QUBO Formulation & QAOA Implementation
+**Status**: Milestone 1 ✅ Complete (41/41 tests passing) · Milestone 2 ✅ Complete & Verified (101/101 tests total)
+**Next**: Milestone 3 — QAOA Implementation (Qiskit 2.x)
 
 ---
 
@@ -16,9 +16,10 @@ pip install -r requirements.txt
 
 ### Run Tests
 ```bash
-pytest tests/ -v                    # Run all tests (84 total)
+pytest tests/ -v                    # Run all tests (101 total)
 pytest tests/test_milestone1.py -v  # Run Milestone 1 tests only (41 tests)
 pytest tests/test_cli.py -v         # Run CLI tests only (43 tests)
+pytest tests/test_qubo.py -v        # Run QUBO tests only (17 tests)
 ```
 
 ### CLI Usage
@@ -114,9 +115,10 @@ q_route/                          # Main package
 ├── __init__.py                   # Package exports
 └── solvers/__init__.py
 
-tests/                            # Pytest suite (84 tests total)
+tests/                            # Pytest suite (101 tests total)
 ├── test_milestone1.py            # Milestone 1 tests (41 tests)
 ├── test_cli.py                   # CLI tests (43 tests) (new)
+├── test_qubo.py                  # QUBO tests (17 tests) (new)
 └── __init__.py
 
 results/                          # Benchmark outputs
@@ -124,6 +126,7 @@ results/                          # Benchmark outputs
 
 docs/                             # Documentation
 ├── FINALIZED_PS.pdf              # Project specification
+├── QUBO_FORMULATION.md           # QUBO formulation (Milestone 2, v2.0)
 ├── Q_ROUTE_PROGRESS_TRACKER.md   # Milestone tracking
 ├── Q_ROUTE_PROGRESS_TRACKER.pdf
 ├── reports/
@@ -139,6 +142,7 @@ docs/                             # Documentation
 
 archive/                          # Out-of-scope and legacy code
 ├── README.md                     # Archive documentation
+├── milestone1_logs/              # Archived Milestone 1 status logs
 ├── out_of_scope/
 │   ├── codes/                    # Freight/warehouse optimization (not CVRP)
 │   ├── research/                 # Freight/warehouse papers, D-Wave report
@@ -221,26 +225,54 @@ README.md                         # This file
 
 ---
 
-## Milestone 2 (Upcoming): QUBO Formulation & QAOA
+## Milestone 2: QUBO Formulation & Exact Verification ✅ Complete & Verified
 
-**Goals**:
-1. Derive QUBO: binary variables `x_{i,j,k}` (vehicle k travels i→j)
-2. Encode constraints as penalties (visit-once, capacity, subtour elimination)
-3. Build `CVRPQUBOBuilder` for automatic QUBO generation
-4. Classical QUBO verification (solve exactly for N≤10)
-5. Penalty weight calibration
+**Tests**: 101/101 passing (41 M1 core + 43 CLI + 17 QUBO)  
+**Optimality gap vs `BruteForceSolver`**: 0.0% on `N_c ∈ {2, 3, 4}` (up to 16 qubits)
 
-**Deliverables**: QUBO math documentation, QUBO builder, classical verification suite.
+### Completed Deliverables
+
+1. **RouteQUBOBuilder** (`q_route/qubo/route_qubo.py`) — Exact position-based single-vehicle TSP QUBO (`N_c^2` qubits: 4/9/16 for N_c=2/3/4). Auto-calibrated penalty `A = max_tour_length + 1`. Strict decoder validates via `validate_solution()`.
+2. **CapacityClusterQUBOBuilder** (`q_route/qubo/cluster_qubo.py`) — Capacity-constrained customer clustering (`y_{i,k}` assignment + binary slack bits, GCD-scaled demands).
+3. **ExactQUBOSolver** (`q_route/qubo/exact_solver.py`) — Vectorized NumPy exact ground-state enumeration (pure NumPy, no SciPy), `n <= 20`.
+4. **QUBO ↔ Ising conversion** (`q_route/qubo/ising.py`) — `qubo_to_ising`, `evaluate_ising`, `ising_to_pauli_terms` (Qiskit-2.x `SparsePauliOp`-ready), `x_to_z`, `z_to_x`. Energy-exact (< 1e-9).
+
+### Test Suite (`tests/`)
+- **Milestone 1 tests** (41 tests):
+  - 5 CVRPInstance tests
+  - 6 validate_solution tests
+  - 5 CVRPGenerator tests
+  - 2 solver interface tests
+  - 3 RandomFeasible tests
+  - 3 NearestNeighbor tests
+  - 4 BruteForce tests
+  - 4 BruteForce regression tests (bug fix verification)
+  - 3 ORTools tests
+  - 2 solver comparison tests
+  - 2 integration tests
+- **CLI tests** (43 tests):
+  - 10 parser tests (defaults, flags, overrides)
+  - 11 prompt helper tests (int, float, yes/no, choice)
+  - 6 instance loading tests (file, random, overrides)
+  - 7 solver selection tests (auto-pruning, timeout)
+  - 5 formatting tests (summary, table, routes)
+  - 2 saving tests
+  - 2 integration workflow tests
+- **QUBO tests** (17 tests):
+  - RouteQUBOBuilder optimality vs BruteForce (9 instances)
+  - All infeasible bitstrings strictly above feasible optimum
+  - CapacityClusterQUBOBuilder capacity feasibility & overload penalties
+  - QUBO↔Ising energy equivalence across all `2^n` bitstrings
 
 ---
 
 ## Dependencies
 
 - **ortools** (≥9.15) — Constraint programming solver
-- **numpy** (≥1.24) — Numerical computations
+- **numpy** (≥1.24) — Numerical computations (QUBO exact solver uses pure NumPy)
 - **pytest** (≥7.4) — Testing framework
 
-No external quantum libraries yet. Qiskit 2.x will be added in Milestone 2.
+No external quantum libraries yet. Qiskit 2.x (`SparsePauliOp`, `qaoa_ansatz`) integration path is prepared in `q_route/qubo/ising.py` and will be added in Milestone 3.
 
 ---
 
